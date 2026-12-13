@@ -1,0 +1,130 @@
+#!/bin/bash
+# Keeps the chosen streaming app running on workspace 1, relaunching it whenever it exits.
+# The choice (geforcenow | steam | moonlight) lives in ~/.config/gfn-appliance/app; the system menu
+# (hold the Xbox button) or gfn-switch writes it and stops the running app, and this loop starts the new one.
+# Extra flags per app: /etc/gfn/<app>-flags (one line), e.g. --ozone-platform=wayland
+CFG="$HOME/.config/gfn-appliance"
+CHOICE="$CFG/app"
+SPLASH="$HOME/.cache/gfn-appliance"
+mkdir -p "$CFG" "$SPLASH"
+# Start-up app (Settings): "last" (default) keeps whatever ran last; otherwise always start with this one.
+start=$(cat "$CFG/startup" 2>/dev/null || echo menu)
+[ -n "$start" ] && [ "$start" != last ] && [ "$start" != menu ] && echo "$start" > "$CHOICE"
+# "menu" (the default): start on the main menu and wait until an app is picked (gfn-switch removes
+# the flag). Not on first boot: the setup wizard picks the app then.
+HOMEF="${XDG_RUNTIME_DIR:-/tmp}/gfn-home"
+rm -f "$HOMEF"
+[ "$start" = menu ] && [ -f "$CFG/setup-done" ] && touch "$HOMEF"
+# First boot: the setup wizard (welcome + controller, internet, TV picture, services, finish).
+# Until it's done no app runs (the apps are downloaded by the wizard), except one being signed
+# in to from the wizard (gfn-signin flag, set by the wizard).
+SIGNIN="${XDG_RUNTIME_DIR:-/tmp}/gfn-signin"
+rm -f "$SIGNIN"
+[ -f "$CFG/setup-done" ] || (sleep 2; /usr/local/bin/gfn-overlay wizard) &
+
+# Loading screen: "Starting <app>" as the wallpaper behind the app until its window covers it.
+splash() {
+  local size f
+  size=$(swaymsg -t get_outputs -r 2>/dev/null | python3 -c 'import json,sys
+o=[x for x in json.load(sys.stdin) if x.get("active")]
+m=o[0]["current_mode"] if o else {}
+print(str(m.get("width",1920))+"x"+str(m.get("height",1080)))' 2>/dev/null || echo 1920x1080)
+  f="$SPLASH/splash-$1-$size.png"
+  [ -s "$f" ] || python3 /usr/local/lib/gfn/splash.py "$1" "$f" "$size" 2>/dev/null
+  [ -s "$f" ] && swaymsg -q "output * bg $f fill"
+}
+
+# Exit with our sway session: otherwise a restarted session leaves this loop running and two
+# copies of the app fight over the screen.
+alive() { [ -S "$SWAYSOCK" ] && swaymsg -q -t get_version 2>/dev/null; }
+while alive; do
+  if [ ! -f "$CFG/setup-done" ] && [ ! -f "$SIGNIN" ]; then
+    [ -n "$wsplash" ] || { splash home; wsplash=1; }
+    sleep 1
+    continue
+  fi
+  if [ -f "$HOMEF" ]; then
+    rm -f "${XDG_RUNTIME_DIR:-/tmp}/gfn-launching"  # nothing starting while on the menu
+    splash home
+    # Keep the menu up until an app is picked (it is relaunched if it closes, e.g. after Sleep).
+    while [ -f "$HOMEF" ] && alive; do
+      pgrep -f "powermenu.py --daemon" >/dev/null || { /usr/local/bin/gfn-overlay power & sleep 3; }
+      sleep 1
+    done
+    continue
+  fi
+  wsplash=
+  app=$(cat "$CHOICE" 2>/dev/null || echo geforcenow)
+  case "$app" in
+    steam)     id=com.valvesoftware.Steam; DEFAULT_FLAGS="-gamepadui" ;;
+    moonlight) id=com.moonlight_stream.Moonlight; DEFAULT_FLAGS="" ;;
+    *)         app=geforcenow; id=com.nvidia.geforcenow; DEFAULT_FLAGS="" ;;
+  esac
+  # Not installed (e.g. picked in setup but not downloaded yet): back to the main menu, don't retry
+  # every few seconds.
+  if ! flatpak info "$id" >/dev/null 2>&1; then
+    echo "[$(date '+%F %T')] $app is not installed: back to the menu"
+    if [ -f "${XDG_RUNTIME_DIR:-/tmp}/gfn-dl/$app" ] && [ "$(cat "${XDG_RUNTIME_DIR:-/tmp}/gfn-dl/$app")" != failed ]; then
+      notify-send -a gfn "Still downloading" "It starts once the download finishes (progress is on its card)" 2>/dev/null
+    else
+      notify-send -a gfn "$app isn't installed" "Download it in System › Apps" 2>/dev/null
+    fi
+    touch "$HOMEF"
+    continue
+  fi
+  # No internet: these are all streaming apps, so say so plainly instead of letting the app fail.
+  if ! ip route get 1.1.1.1 >/dev/null 2>&1; then
+    echo "[$(date '+%F %T')] offline: not starting $app"
+    notify-send -a gfn -u critical "No internet connection" "Check the network cable, or Wi-Fi in System › Network" 2>/dev/null
+    touch "$HOMEF"
+    continue
+  fi
+  # Weak Wi-Fi: warn once per boot (it still starts). /proc/net/wireless link quality is out of 70.
+  if [ -z "$wifi_warned" ] && dev=$(ip route get 1.1.1.1 2>/dev/null | grep -o 'dev [^ ]*' | cut -d' ' -f2) &&
+     [ -d "/sys/class/net/$dev/wireless" ]; then
+    q=$(awk -v d="$dev:" '$1==d{print int($3)}' /proc/net/wireless)
+    if [ -n "$q" ] && [ "$q" -lt 35 ]; then
+      notify-send -a gfn "Weak Wi-Fi signal ($(( q * 100 / 70 ))%)" "The picture may stutter: a network cable, or the box nearer the router, helps" 2>/dev/null
+      wifi_warned=1
+    fi
+  fi
+  FLAGS="$DEFAULT_FLAGS $(cat "/etc/gfn/$app-flags" 2>/dev/null || true)"
+  splash "$app"
+  # Loading screen up: Esc / B cancels until the app's window appears (gfn-hotkeys, gfn-switch home)
+  touch "${XDG_RUNTIME_DIR:-/tmp}/gfn-launching"
+  echo "[$(date '+%F %T')] starting $app"
+  started=$(date +%s)
+  # nice -5: ahead of everything else on the box (allowed by /etc/security/limits.d/gfn.conf).
+  # shellcheck disable=SC2086
+  if [ "$app" = moonlight ]; then
+    # Moonlight must decode with VA-API. With RADV's Vulkan video flag set (needed by GeForce NOW)
+    # it tries Vulkan decoding, fails, and drops to software decoding.
+    # Run it through XWayland: on native Wayland its Vulkan renderer sometimes breaks sway's
+    # explicit-sync protocol (wp_linux_drm_syncobj "Acquire point set but no buffer attached"),
+    # sway drops the connection and the stream ends back at the app list. Under X11 it uses the
+    # VA-API renderer (hardware HEVC decode, confirmed on the 2200G).
+    env -u RADV_PERFTEST -u RADV_EXPERIMENTAL SDL_VIDEODRIVER=x11 QT_QPA_PLATFORM=xcb \
+      nice -n -5 flatpak run --nosocket=wayland --socket=x11 "$id" $FLAGS
+  else
+    nice -n -5 flatpak run "$id" $FLAGS
+  fi
+  rc=$?
+  echo "[$(date '+%F %T')] $app exited ($rc)"
+  # Switched or closed on purpose: start the next one straight away. Crashing on launch: back off,
+  # and after 3 quick exits in a row stop retrying and show the "couldn't start" screen.
+  ran=$(( $(date +%s) - started ))
+  if [ "$ran" -lt 20 ] && [ ! -f "$HOMEF" ] && [ "$(cat "$CHOICE" 2>/dev/null)" = "$app" ]; then
+    fails=$(( ${fails:-0} + 1 ))
+  else
+    fails=0
+  fi
+  if [ "$fails" -ge 3 ]; then
+    echo "[$(date '+%F %T')] $app keeps closing: showing the problem screen"
+    echo "$app" > "${XDG_RUNTIME_DIR:-/tmp}/gfn-failed"
+    fails=0
+    touch "$HOMEF"
+    (sleep 1; /usr/local/bin/gfn-overlay power) &
+    continue
+  fi
+  if [ "$ran" -lt 10 ]; then sleep 3; else sleep 0.3; fi
+done

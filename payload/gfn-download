@@ -1,0 +1,34 @@
+#!/bin/bash
+# Downloads apps in the background, one after another, so setup and the menu don't have to wait.
+#   gfn-download APP...    (geforcenow | steam | moonlight)
+# Progress per app in $XDG_RUNTIME_DIR/gfn-dl/<app>: "queued", "<percent> <step text>" while
+# downloading, "failed" if it didn't work (removed once installed). The main menu draws it on the
+# app's card. Runs as the kiosk user; gfn-admin does the install as root.
+R="${XDG_RUNTIME_DIR:-/tmp}/gfn-dl"
+mkdir -p "$R"
+for a in "$@"; do [ -f "$R/$a" ] && [ "$(cat "$R/$a")" != failed ] || echo queued > "$R/$a"; done
+exec 9>"$R/.lock"
+flock 9  # one download job at a time: a second call waits, then finds its apps queued or done
+name() { case "$1" in geforcenow) echo "GeForce NOW" ;; steam) echo Steam ;; moonlight) echo Moonlight ;;
+  *) echo "$1" ;; esac; }
+for a in "$@"; do
+  [ -f "$R/$a" ] && [ "$(cat "$R/$a")" != failed ] || continue
+  echo "0 Starting" > "$R/$a"
+  sudo -n /usr/local/bin/gfn-admin install-app "$a" 2>&1 | while IFS= read -r line; do
+    # flatpak: "Installing 2/5… ███  42%  3.1 MB/s" ; gfn-admin: ">> Downloading Steam"
+    # Overall percent: steps done plus this step's share (steps differ in size, so it's rough).
+    pct=$(grep -o '[0-9]\+%' <<<"$line" | tail -1 | tr -d %)
+    st=$(grep -o '[0-9]\+/[0-9]\+' <<<"$line" | head -1)
+    if [ -n "$pct" ] && [ -n "$st" ]; then
+      echo "$(( ( (${st%/*} - 1) * 100 + pct ) / ${st#*/} )) $st" > "$R/$a.tmp" && mv -f "$R/$a.tmp" "$R/$a"
+    fi
+    case "$line" in *%*) ;; *) echo "$line" >> "$R/$a.log" ;; esac
+  done
+  if [ "${PIPESTATUS[0]}" -eq 0 ]; then
+    rm -f "$R/$a"
+    notify-send -a gfn "Download finished" "$(name "$a") is ready to play" 2>/dev/null
+  else
+    echo failed > "$R/$a"
+    notify-send -a gfn -u critical "Download failed" "$(name "$a"): try again in System › Apps" 2>/dev/null
+  fi
+done

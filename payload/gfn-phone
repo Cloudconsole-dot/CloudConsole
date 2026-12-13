@@ -1,0 +1,70 @@
+#!/usr/bin/python3
+"""Type on your phone: a one-page web form on the local network, opened from a QR code on the
+on-screen keyboard. What the phone sends is written to OUT (read by the menu, which uses it as if it
+had been typed on the TV), so passwords never have to be typed with a controller.
+  gfn-phone TOKEN OUT     serve http://<box>:8765/TOKEN until the menu stops it (max 15 min)
+Only requests carrying the random TOKEN (in the QR code) are accepted."""
+import html
+import os
+import sys
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TOKEN, OUT = sys.argv[1], sys.argv[2]
+PORT = 8765
+PAGE = """<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Cloud Console</title><style>
+body{font-family:system-ui,sans-serif;background:#0c0e12;color:#ebeef2;margin:0;padding:24px}
+h1{font-size:22px;margin:0 0 6px}p{color:#8c929c;margin:0 0 18px}
+input{width:100%;box-sizing:border-box;font-size:20px;padding:14px;border-radius:10px;border:2px solid #22d3ee;
+background:#1c2028;color:#fff}label{display:block;margin:12px 0;color:#8c929c}
+button{margin-top:6px;width:100%;font-size:20px;padding:14px;border:0;border-radius:10px;background:#22d3ee;
+color:#0c0e12;font-weight:700}</style></head><body>
+<h1>Type on your phone</h1><p>@TITLE@</p>
+<form method=post><input name=t id=t type=@TYPE@ autofocus autocomplete=off autocapitalize=off>
+<label><input type=checkbox style="width:auto" onclick="t.type=this.checked?'text':'password'"> Show</label>
+<button>Send to the TV</button></form></body></html>"""
+DONE = """<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<body style="font-family:system-ui;background:#0c0e12;color:#ebeef2;padding:24px">
+<h1 style="font-size:22px">Sent ✓</h1><p style="color:#8c929c">Look at the TV. You can close this page.</p>"""
+
+
+class H(BaseHTTPRequestHandler):
+    def ok(self):
+        return self.path.strip("/") == TOKEN
+
+    def reply(self, code, body):
+        b = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if not self.ok():
+            return self.reply(404, "Not found")
+        title = os.environ.get("GFN_PHONE_TITLE", "Text for the TV")
+        secret = os.environ.get("GFN_PHONE_SECRET") == "1"
+        self.reply(200, PAGE.replace("@TITLE@", html.escape(title)).replace("@TYPE@", "password" if secret else "text"))
+
+    def do_POST(self):
+        if not self.ok():
+            return self.reply(404, "Not found")
+        n = min(int(self.headers.get("Content-Length") or 0), 4096)
+        txt = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace")).get("t", [""])[0]
+        fd = os.open(OUT + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(txt)
+        os.replace(OUT + ".tmp", OUT)
+        self.reply(200, DONE)
+
+    def log_message(self, *a):
+        pass
+
+
+srv = ThreadingHTTPServer(("", PORT), H)
+threading.Timer(900, srv.shutdown).start()
+srv.serve_forever()

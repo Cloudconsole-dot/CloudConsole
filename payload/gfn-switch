@@ -1,0 +1,26 @@
+#!/bin/bash
+# Switch the kiosk app: gfn-switch geforcenow|moonlight|steam|previous|home
+# home: stop the app and show the main menu (end of first-boot setup).
+# Writes the choice, remembers the one before it (double-tap the Xbox button to go back), and stops
+# the running app; gfn-app-loop starts the new one.
+D="$HOME/.config/gfn-appliance"; mkdir -p "$D"
+cur=$(cat "$D/app" 2>/dev/null || echo geforcenow)
+new=$1
+[ "$new" = previous ] && new=$(cat "$D/previous" 2>/dev/null || echo "")
+case "$new" in geforcenow|moonlight|steam|home) ;; *) exit 1 ;; esac
+if [ "$new" = home ]; then
+  touch "${XDG_RUNTIME_DIR:-/tmp}/gfn-home"
+else
+  rm -f "${XDG_RUNTIME_DIR:-/tmp}/gfn-home"  # start-up menu: an app was picked, gfn-app-loop goes on
+  [ "$new" = "$cur" ] && exit 0
+  echo "$cur" > "$D/previous"
+  echo "$new" > "$D/app"
+fi
+declare -A ID=([geforcenow]=com.nvidia.geforcenow [moonlight]=com.moonlight_stream.Moonlight
+               [steam]=com.valvesoftware.Steam)
+if [ -n "${ID[$cur]:-}" ]; then  # an unknown old choice has nothing to stop
+  flatpak kill "${ID[$cur]}" 2>/dev/null
+  # Cancelled on the loading screen: the app may not be registered with flatpak yet.
+  [ "$new" = home ] && pkill -f "flatpak run.* ${ID[$cur]}" 2>/dev/null
+fi
+exit 0
